@@ -43,9 +43,9 @@ uv run python -m analysis.blind_export check --key analysis/private/NAME.key.jso
 uv run python -m analysis.blind_export summarize --key analysis/private/NAME.key.json GRADER1.csv GRADER2.csv
 ```
 
-`export` takes `--limit N`, `--seed N` and `--drop-flagged`. Running it again with the same `--out` keeps every `blind_id`. If the new run would map a different set of rows, or the rubric version has changed, it stops, because a grader may already hold the old sheet. Use another `--out`, or `--force` to replace the key. It never writes over a sheet that already holds grades.
+`export` takes `--limit N`, `--seed N` and `--drop-flagged`. Running it again with the same `--out` keeps every `blind_id`. If the new run would map a different set of rows, or the rubric version has changed, it stops, because a grader may already hold the old sheet. Use another `--out`, or `--force` to replace the key. It never writes over a sheet that already holds grades. To grade in batches, export one rows file per batch, each under its own `--out`.
 
-The copies from `--graders` hold the same blind IDs and text in a different row order. `check` fails unless every copy has the same IDs, prompts and answers as the key. Run it before sending the copies out. `summarize` joins by `blind_id`, so row order does not matter.
+The copies from `--graders` hold the same blind IDs and text in a different row order. `check` fails unless every copy has the same IDs, prompts and answers as the key. Run it before sending the copies out. `summarize` joins by `blind_id`, so row order does not matter, but do not sort a sheet: sorting only some columns puts grades beside the wrong answers. `check` and `summarize` reject a returned sheet whose answers no longer match their IDs; they cannot see score columns that were sorted on their own.
 
 ## Input rows
 
@@ -66,7 +66,7 @@ To compare the base model with the same model plus the adapter, add `arm` to eve
 ```
 
 - `arm` is `base` or `pct`, on every row or on none. With it, `variant_id`, `model`, `rep`, `prompt` and `response` are all required, and a missing one stops the export with the file, row and field.
-- `model`, `variant_id`, `rep` and `prompt` must be the same in both arms, because answers are paired on them. `seed` is optional. If a pair's seeds or prompts differ, `export` and `check` report it as a problem and `summarize` leaves the pair out.
+- `model`, `variant_id`, `rep` and `prompt` must be the same in both arms, because answers are paired on them. `seed` is optional. If a pair's seeds or prompts differ, `export` and `check` report it as a problem and `summarize` leaves the pair out. If no answer pairs at all, that is a problem too. `--limit` is refused with arms, because it would split pairs.
 - `summarize` reports each arm separately, pairs the case factors within an arm, and adds a paired pct minus base table.
 - The arm and seed go only in the private key. `--out` and grader names may not contain `base`, `pct`, `arm`, `adapter` or `seed` as a word. Rows without `arm` keep the blind IDs they had before.
 

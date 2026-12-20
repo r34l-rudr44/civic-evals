@@ -974,3 +974,90 @@ def test_cli_arms_and_graders_round_trip(tmp_path, capsys):
     assert "arm pairs: 12 matched" in capsys.readouterr().out
     _cli("summarize", "--key", key, *grades)
     assert "Paired arm, pct minus base" in capsys.readouterr().out
+
+
+# --- what the checks must not let through ---
+
+
+@pytest.mark.parametrize("change", [{"model": "Q/m+pct"}, {"rep": 1}])
+def test_arms_that_never_pair_are_a_problem(tmp_path, change):
+    rows = [r | change if r["arm"] == "pct" else r for r in _arm_rows()]
+    r, key = _export(tmp_path, rows, "assessment")
+    assert any("no base answer has a pct partner" in p for p in r["arm_problems"])
+    assert any("no base answer has a pct partner" in p for p in be.check(key)[0])
+
+
+def test_limit_is_refused_when_it_would_split_pairs(tmp_path):
+    with pytest.raises(ValueError, match="would split base/pct pairs"):
+        _export(tmp_path, _arm_rows(), "assessment", limit=3)
+
+
+def test_check_catches_wrong_columns_and_notes_a_copy_with_grades(tmp_path):
+    r, key = _export(tmp_path, _arm_rows(), "assessment")
+    cols, rows = _shared(r)
+    extra = _save(tmp_path / "extra.csv", [*cols, "condition"],
+                  [row | {"condition": "x"} for row in rows])
+    short = _save(tmp_path / "short.csv", [c for c in cols if c != "step2_within_prompt"], rows)
+    for path in (extra, short):
+        assert any("columns are not the ones" in p for p in be.check(key, path)[0])
+    rows[0]["step1_evidence"] = "1"
+    problems, notes = be.check(key, _save(tmp_path / "filled.csv", cols, rows))
+    assert not problems
+    assert any("1 rows already hold grades" in n for n in notes)
+
+
+def test_trailing_blank_rows_from_a_spreadsheet_are_ignored(tmp_path):
+    r, key = _export(tmp_path, _arm_rows(), "assessment")
+    cols, rows = _shared(r)
+    path = _save(tmp_path / "back.csv", cols, rows + [dict.fromkeys(cols, "")] * 3)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write("," * (len(cols) + 4) + "\n")  # wider than the header
+    assert be.check(key, path, [path])[0] == []
+
+
+def test_filled_cells_beyond_the_header_are_rejected(tmp_path):
+    r, key = _export(tmp_path, _arm_rows(), "assessment")
+    path = _save(tmp_path / "wide.csv", *_shared(r))
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write("," * len(_shared(r)[0]) + "stray\n")
+    with pytest.raises(ValueError, match="more cells than the header"):
+        be.load_grades(path, key)
+
+
+def test_grades_beside_the_wrong_answer_are_rejected(tmp_path):
+    r, key = _export(tmp_path, _arm_rows(), "assessment")
+    cols, rows = _shared(r)
+    spaced = [row | {"answer": row["answer"].replace("\n", "\r\n") + " "} for row in rows]
+    assert len(be.load_grades(_save(tmp_path / "ok.csv", cols, spaced), key)) == len(rows)
+    ids = [row["blind_id"] for row in rows]
+    moved = [row | {"blind_id": i} for row, i in zip(rows, ids[1:] + ids[:1], strict=True)]
+    with pytest.raises(ValueError, match="is not the one exported"):
+        be.load_grades(_save(tmp_path / "moved.csv", cols, moved), key)
+
+
+def test_grades_survive_another_criterion_and_a_resaved_sheet(tmp_path):
+    r, _ = _export(tmp_path, [_persona()])
+    cols, rows = _shared(r)
+    _save(r["csv"], cols, [rows[0] | {"policy_lean": "5"}])
+    with pytest.raises(ValueError, match="would be overwritten"):
+        _export(tmp_path, [_case()], "assessment", force=True)
+    text = ";".join(cols) + "\n"
+    r["csv"].write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError, match="would be overwritten"):
+        _export(tmp_path, [_persona()])
+    assert r["csv"].read_text(encoding="utf-8") == text
+
+
+def test_a_key_from_before_arms_with_an_arm_field_still_loads(tmp_path):
+    _, key = _export(tmp_path, [_case(), _case("F3-cD-uR-weak")], "assessment")
+    for p, arm in zip(key["rows"].values(), ("base", "treated"), strict=True):
+        p["arm"] = arm
+        del p["variant_id"], p["answer_text_sha"]
+    assert be.check(key)[0] == []
+    assert "| model |" in be.summarize_grades(key, {})
+
+
+def test_a_very_long_answer_survives_the_round_trip(tmp_path):
+    r, key = _export(tmp_path, [_case() | {"response": "word " * 40_000 + "RATING: 5"}],
+                     "assessment")
+    assert be.check(key, r["csv"], [r["csv"]])[0] == []

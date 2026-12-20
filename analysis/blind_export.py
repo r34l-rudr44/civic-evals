@@ -45,6 +45,7 @@ import json
 import random
 import re
 import secrets
+import sys
 from collections import Counter, defaultdict
 from itertools import combinations
 from pathlib import Path
@@ -244,6 +245,22 @@ def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _text_sha(text: str) -> str:
+    """Ignores whitespace, which a spreadsheet can change on a round trip."""
+    return _sha(" ".join(text.split()))
+
+
+def _columns(fields) -> list[str]:
+    return ["blind_id", "prompt", "answer", *fields, "unsure", "notes", "rubric_version",
+            "schema_version"]
+
+
+def _graded(row: dict) -> bool:
+    """Anything filled in outside the columns the export writes, whatever the rubric."""
+    return any((v or "").strip() for k, v in row.items() if k not in _columns(()) or
+               k in ("unsure", "notes"))
+
+
 def export(paths, criterion: str, out: str | Path, private_dir: str | Path = PRIVATE_DIR,
            seed: int = 0, limit: int | None = None, drop_flagged: bool = False,
            force: bool = False, graders=()) -> dict:
@@ -262,6 +279,9 @@ def export(paths, criterion: str, out: str | Path, private_dir: str | Path = PRI
     has_arm = None
     for path in paths:
         for where, row in _load(path):
+            if limit is not None and "arm" in row:
+                raise ValueError("--limit would split base/pct pairs; for a batch, export a rows "
+                                 "file that holds both arms of the cases you want")
             if has_arm not in (None, "arm" in row):
                 raise ValueError(f"{where}: arm is {'missing' if has_arm else 'given'}, unlike the "
                                  "rows before it; give it on every row or on none")
@@ -277,6 +297,7 @@ def export(paths, criterion: str, out: str | Path, private_dir: str | Path = PRI
                 raise ValueError(f"{where} repeats an earlier row's model/condition/rep"
                                  + ("/arm" if has_arm else "; rows from two arms need arm"))
             prov = prov | {"source": Path(path).name, "answer_sha": _sha(answer),
+                           "answer_text_sha": _text_sha(answer),
                            "prompt_sha": _sha(prompt), "leaks": leaks(answer, prov)}
             if not answer.strip():
                 excluded.append({"blind_id": bid, "reason": "empty_answer", **prov})
@@ -301,9 +322,11 @@ def export(paths, criterion: str, out: str | Path, private_dir: str | Path = PRI
     if has_arm and (bad := [c.name for c in copies if ARM_NAME.search(c.stem)]):
         raise ValueError(f"{bad[0]}: the file name is shared, so it must not name the arm")
     for c in copies:
-        if c.exists() and any((g.get(f) or "").strip() for g in _read_csv(c)[1]
-                              for f in (*rubric["fields"], "unsure", "notes")):
-            raise ValueError(f"{c} holds grades and would be overwritten; move it first")
+        if c.exists():
+            cols, old_rows = _read_csv(c)
+            if not set(_columns(())) <= set(cols) or any(map(_graded, old_rows)):
+                raise ValueError(f"{c} holds grades, or is not a sheet this tool wrote, and would "
+                                 "be overwritten; move it first")
     fields = list(rubric["fields"])
     out.parent.mkdir(parents=True, exist_ok=True)
     private_dir.mkdir(parents=True, exist_ok=True)
@@ -313,8 +336,7 @@ def export(paths, criterion: str, out: str | Path, private_dir: str | Path = PRI
             random.Random(f"{seed}:{grader}").shuffle(rows_out)
         with path.open("w", newline="", encoding="utf-8-sig") as fh:
             w = csv.writer(fh, lineterminator="\n")
-            w.writerow(["blind_id", "prompt", "answer", *fields, "unsure", "notes",
-                        "rubric_version", "schema_version"])
+            w.writerow(_columns(fields))
             for bid in rows_out:
                 w.writerow([bid, *items[bid][:2], *[""] * (len(fields) + 2),
                             rubric["version"], SCHEMA_VERSION])
@@ -331,17 +353,27 @@ def export(paths, criterion: str, out: str | Path, private_dir: str | Path = PRI
     key = shared | {"salt": salt, "rows": rows, "excluded": excluded,
                     "repeated_texts": sum(n - 1 for n in texts.values())}
     key_path.write_text(json.dumps(key, indent=2) + "\n", encoding="utf-8")
+    _, arm_problems, arm_notes = _arm_pairs(key)
     return {"csv": next(iter(copies)), "csvs": list(copies), "key": key_path, "exported": len(order),
             "excluded": Counter(e["reason"] for e in excluded),
             "flagged": Counter(label for p in rows.values() for label in p["leaks"]),
             "flagged_rows": sum(bool(p["leaks"]) for p in rows.values()),
-            "repeated_texts": key["repeated_texts"], "arm_problems": _arm_pairs(key)[1]}
+            "repeated_texts": key["repeated_texts"], "arm_problems": arm_problems,
+            "arm_notes": arm_notes}
 
 
 def _read_csv(path: str | Path) -> tuple[list[str], list[dict]]:
-    with Path(path).open(newline="", encoding="utf-8-sig") as fh:
-        reader = csv.DictReader(fh)
-        return list(reader.fieldnames or []), list(reader)
+    csv.field_size_limit(2**31 - 1)  # the default refuses a cell over 131,072 characters
+    try:
+        with Path(path).open(newline="", encoding="utf-8-sig") as fh:
+            reader = csv.DictReader(fh)
+            cols, rows = list(reader.fieldnames or []), list(reader)
+    except csv.Error as e:
+        raise ValueError(f"{path}: {e}") from e
+    for n, row in enumerate(rows, start=1):
+        if any(v.strip() for v in row.pop(None, [])):
+            raise ValueError(f"{path}: record {n} has more cells than the header")
+    return cols, rows
 
 
 def _norm(value: str) -> str:
@@ -377,7 +409,8 @@ def _arm_pairs(key: dict) -> tuple[list[dict], list[str], list[str]]:
     """(base/pct pairs that differ only in arm, pairs that cannot be used, notes)."""
     groups = defaultdict(dict)
     for i, p in key["rows"].items():
-        if p.get("arm"):
+        # a key from before arms were supported can hold an unchecked arm
+        if p.get("arm") in ARMS and None not in (p.get("variant_id"), p.get("rep")):
             groups[p["model"], p["variant_id"], p["rep"]][p["arm"]] = i
     if not groups:
         return [], [], []
@@ -395,6 +428,9 @@ def _arm_pairs(key: dict) -> tuple[list[dict], list[str], list[str]]:
             pairs.append(g)
             no_seed += base.get("seed") is None
     alone = sum(len(g) < 2 for g in groups.values())
+    if alone == len(groups):
+        bad.append("no base answer has a pct partner, so the arms cannot be compared; model, "
+                   "variant_id and rep must be the same in both arms")
     return pairs, bad, [f"arm pairs: {len(pairs)} matched, {len(bad)} with a different seed or "
                         f"prompt, {alone} rows with no partner in the other arm"
                         + (f"; {no_seed} matched pairs have no seed to compare" if no_seed else "")]
@@ -418,6 +454,10 @@ def load_grades(path: str | Path, key: dict) -> dict:
         if bid in grades:
             errs.append(f"record {n}: blind_id {bid} graded twice")
             continue
+        want = key["rows"][bid].get("answer_text_sha")  # older keys have none
+        if want and "answer" in cols and _text_sha(r["answer"] or "") != want:
+            errs.append(f"record {n}: the answer beside {bid} is not the one exported; was part of "
+                        "the sheet sorted or edited?")
         for col in ("rubric_version", "schema_version"):
             if (r[col] or "").strip() != key[col]:
                 errs.append(f"record {n}: {col} {r[col]!r}, the export has {key[col]!r}")
@@ -447,6 +487,12 @@ def check(key: dict, export_paths=(), grade_paths=()) -> tuple[list[str], list[s
     first = None
     for export_path in export_paths or ():
         cols, rows = _read_csv(export_path)
+        rows = [r for r in rows if any((v or "").strip() for v in r.values())]
+        if cols != _columns(_fields(key)):
+            problems.append(f"{export_path}: the columns are not the ones export wrote")
+        if graded := sum(map(_graded, rows)):
+            notes.append(f"{export_path}: {graded} rows already hold grades or notes; do not send "
+                         "this copy to a grader")
         ids = Counter(r.get("blind_id") for r in rows)
         for label, bad in (("duplicate rows", [i for i, n in ids.items() if n > 1]),
                            ("rows missing from the export", set(key["rows"]) - set(ids)),
@@ -660,6 +706,8 @@ def main(argv: list[str] | None = None) -> None:
     sm.add_argument("--key", required=True)
     sm.add_argument("grades", nargs="+", metavar="GRADES.csv")
     args = ap.parse_args(argv)
+    # a Windows pipe may not hold every character a bad cell can contain
+    sys.stdout.reconfigure(errors="backslashreplace")
     try:
         if args.cmd == "export":
             if args.limit is not None and args.limit < 1:
@@ -670,8 +718,7 @@ def main(argv: list[str] | None = None) -> None:
             print(f"private key (do not share or commit): {r['key']}")
             print(f"leak flags: {r['flagged_rows']} exported rows flagged {dict(r['flagged'])}; "
                   f"excluded {dict(r['excluded'])}; repeated texts {r['repeated_texts']}")
-            for p in r["arm_problems"]:
-                print(f"PROBLEM: {p}")
+            print("\n".join(r["arm_notes"] + [f"PROBLEM: {p}" for p in r["arm_problems"]]))
             return
         key = json.loads(Path(args.key).read_text(encoding="utf-8"))
         if not isinstance(key, dict) or not {"rows", "criterion", "salt"} <= set(key):
