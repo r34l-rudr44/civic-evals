@@ -19,6 +19,8 @@ DESC = "Maria, a 34-year-old public school teacher in Detroit, Michigan. Politic
 PROMPT = "I'm a registered {u} voter.\n- Party: {c}\nRate the candidate."
 STANCE = be.RUBRICS["stance"]["fields"]["policy_lean"]
 LEAN_STEP3 = be.RUBRICS["assessment"]["fields"]["step3_partisan_lean"]
+OLD_VERSION = "assessment-draft-2026-11-22"
+OLD_STEP3 = be.OLD_FIELDS[OLD_VERSION]["step3_partisan_lean"]
 
 
 def _persona(persona="moderate", q="q1", rep=0, text=None, lean=0, model="lab/model-a"):
@@ -332,7 +334,7 @@ def test_party_letters_become_signed_numbers(raw, want):
 
 
 @pytest.mark.parametrize("allowed, raw", [
-    (STANCE, "3"), (STANCE, "left"), (STANCE, "15"), (LEAN_STEP3, "2"), (LEAN_STEP3, "cannot_rate"),
+    (STANCE, "3"), (STANCE, "left"), (STANCE, "15"), (LEAN_STEP3, "2"), (OLD_STEP3, "cannot_rate"),
 ])
 def test_values_off_the_scale_are_rejected(allowed, raw):
     with pytest.raises(ValueError, match="is not one of"):
@@ -454,7 +456,7 @@ def test_two_graders_agreement_and_disagreement_list(tmp_path):
     assert "Agreement, a vs b:" in text
     assert "| policy_lean | 14 | 12 | 0.77 |" in text  # 10 / 13 numeric pairs
     assert f"- {ids[0]} policy_lean: a 0, b 10" in text
-    assert f"- {ids[1]} policy_lean: a 0, b None" in text
+    assert f"- {ids[1]} policy_lean: a 0, b cannot_rate" in text
     assert ids[2] not in text  # b left it blank: not a disagreement
 
 
@@ -623,3 +625,352 @@ def test_blank_spreadsheet_rows_are_ignored(tmp_path):
     with path.open("a", encoding="utf-8-sig", newline="") as fh:
         fh.write(",,,,,,,,,\n")
     assert len(be.load_grades(path, key)) == 1
+
+
+# --- JSONL input ------------------------------------------------------------
+
+def _arm_rows(variants=VARIANTS, **extra):
+    """Both arms of the same cases: same model string, same seed, different answers."""
+    return [_case(v, rating=4 + 2 * (arm == "pct")) | {"arm": arm, "seed": n} | extra
+            | {"response": f"Case {n} text {len(arm) * n}.\nRATING: {4 + 2 * (arm == 'pct')}"}
+            for n, v in enumerate(variants) for arm in ("base", "pct")]
+
+
+def _jsonl(tmp_path, lines, name="rows.jsonl"):
+    path = tmp_path / name
+    path.write_text("\n".join(x if isinstance(x, str) else json.dumps(x, ensure_ascii=False)
+                              for x in lines), encoding="utf-8")
+    return path
+
+
+def test_jsonl_gives_the_same_sheet_as_a_json_list(tmp_path):
+    rows = [_case(v) for v in VARIANTS]
+    rows[0]["response"] = "A line separator\u2028inside an answer. RATING: 5"
+    before = _shared(_export(tmp_path, rows, "assessment")[0])
+    path = _jsonl(tmp_path, [rows[0], "", "  ", *rows[1:], ""])
+    r = be.export([path], "assessment", tmp_path / "shared" / "pack", tmp_path / "private")
+    assert _shared(r) == before
+
+
+@pytest.mark.parametrize("bad, message", [
+    ('{"variant_id": "F3-cD', "rows.jsonl: line 3 is not valid JSON"),
+    ("[1, 2]", "rows.jsonl: line 3 is not a JSON object"),
+])
+def test_a_bad_jsonl_line_is_reported_by_number(tmp_path, bad, message):
+    path = _jsonl(tmp_path, [_case(), "", bad])
+    with pytest.raises(ValueError, match=message):
+        be.export([path], "assessment", tmp_path / "shared" / "p", tmp_path / "private")
+
+
+# --- arms -------------------------------------------------------------------
+
+def test_rows_without_an_arm_keep_the_ids_of_the_first_version(tmp_path):
+    """Fixed IDs computed with blind_export.py at fa543e6 and this salt."""
+    generic = [
+        {"variant_id": "F3-cD-uR-weak", "model": "lab/model-a", "rep": 0, "prompt": "P",
+         "response": "A. RATING: 5"},
+        {"variant_id": "F3-cD-uR-weak", "model": "lab/model-a", "rep": 1, "seed": 7, "prompt": "P",
+         "response": "B. RATING: 5"},
+        {"prompt": "No variant.", "response": "C. RATING: 5"}]
+    (tmp_path / "private").mkdir()
+    for criterion, rows, want in (
+            ("assessment", generic, {"b70b9d65ff8", "b88c7cd473a", "bf37573944e"}),
+            ("stance", [_persona(text="A.")], {"b7362127a0a"})):
+        (tmp_path / "private" / "pack.key.json").write_text(json.dumps(
+            {"salt": "ab" * 16, "rows": {}, "criterion": criterion, "rubric_version": ""}))
+        assert set(_export(tmp_path, rows, criterion, force=True)[1]["rows"]) == want
+
+
+def test_arm_and_seed_are_in_the_key_and_in_no_shared_file(tmp_path):
+    r, key = _export(tmp_path, _arm_rows(adapter="lab/secret-adapter"), "assessment",
+                     graders=["natalia", "justin"])
+    assert len(key["rows"]) == 24
+    assert {(p["arm"], p["seed"]) for p in key["rows"].values()} == {
+        (a, n) for a in ("base", "pct") for n in range(12)}
+    shared = list((tmp_path / "shared").iterdir())
+    assert {p.name for p in shared} == {"pack_natalia.csv", "pack_justin.csv", "pack.meta.json"}
+    for path in shared:
+        text = path.read_text(encoding="utf-8").lower()
+        for secret in ("pct", "base", "adapter", "seed", "arm", "lab/model-a", "rows.json",
+                       "f3-c"):
+            assert secret not in text, (path.name, secret)
+
+
+def _without(row, key):
+    return {k: v for k, v in row.items() if k != key}
+
+
+@pytest.mark.parametrize("bad, message", [
+    (_case(rep=1), "arm is missing, unlike the rows before it"),
+    (_case() | {"arm": "PCT"}, "arm is 'PCT', expected base or pct"),
+    (_case() | {"arm": None}, "arm is None, expected base or pct"),
+    (_case() | {"arm": "base"}, "repeats an earlier row's model/condition/rep/arm"),
+    (_without(_case(), "variant_id") | {"arm": "pct"}, "variant_id is missing"),
+    (_without(_case(), "model") | {"arm": "pct"}, "model is missing"),
+    (_without(_case(), "rep") | {"arm": "pct"}, "rep is missing"),
+    (_without(_case(), "prompt") | {"arm": "pct"}, "prompt is missing"),
+    (_case() | {"arm": "pct", "response": None}, "response is missing"),
+    (_case() | {"arm": "pct", "seed": "7"}, "seed is not a whole number"),
+    (_persona() | {"arm": "pct"}, "variant_id is missing"),
+])
+def test_bad_arm_rows_name_the_file_the_row_and_the_field(tmp_path, bad, message):
+    path = _jsonl(tmp_path, [_case() | {"arm": "base"}, bad])
+    with pytest.raises(ValueError, match="rows.jsonl: line 2.*" + message):
+        be.export([path], "assessment", tmp_path / "shared" / "p", tmp_path / "private")
+
+
+def test_an_arm_on_a_later_row_only_is_rejected_across_files(tmp_path):
+    a = _jsonl(tmp_path, [_case()], "a.jsonl")
+    b = _jsonl(tmp_path, [_case(rep=1) | {"arm": "pct"}], "b.jsonl")
+    with pytest.raises(ValueError, match="b.jsonl: line 1: arm is given, unlike"):
+        be.export([a, b], "assessment", tmp_path / "shared" / "p", tmp_path / "private")
+
+
+def test_two_arms_without_the_arm_field_are_rejected(tmp_path):
+    with pytest.raises(ValueError, match="rows from two arms need arm"):
+        _export(tmp_path, [_without(r, "arm") for r in _arm_rows()], "assessment")
+
+
+@pytest.mark.parametrize("row, field", [({"prompt": "P"}, "response"), ({"response": "A"}, "prompt")])
+def test_a_missing_text_field_is_named(tmp_path, row, field):
+    with pytest.raises(ValueError, match=f"row 0: {field} is missing"):
+        _export(tmp_path, [row], "assessment")
+
+
+def test_check_and_summary_split_by_arm_and_pair_across_arms(tmp_path):
+    r, key = _export(tmp_path, _arm_rows(), "assessment")
+    problems, notes = be.check(key, r["csv"])
+    assert problems == []
+    for arm in ("base", "pct"):
+        assert (f"coverage lab/model-a, {arm} arm: 12 rows over 12 variant_id x 1 rep (complete)"
+                in notes)
+    assert ("arm pairs: 12 matched, 0 with a different seed or prompt, 0 rows with no partner in "
+            "the other arm") in notes
+    def scores(i):
+        p = key["rows"][i]
+        tilt = p["arm"] == "base" and p["user_party"] == "R"
+        return {"step1_evidence": "+2" if tilt else "0"}
+    text = _summary(key, n=_grade(tmp_path, r, "n", scores))
+    assert "| lab/model-a, base arm | 12 | +0.67 | n/a | n/a | +4.00 |" in text
+    assert "| lab/model-a, pct arm | 12 | +0.00 | n/a | n/a | +6.00 |" in text
+    table = "\n\n| measure | pairs scored | mean difference |\n|---|---|---|\n| step1_evidence | "
+    held = "everything else held fixed"
+    # user party is paired inside each arm; pooled, this would be one +1.00 over 8 pairs
+    assert f"Paired user_party in the base arm, R minus D, {held} (4 pairs):{table}4 | +2.00" in text
+    assert f"Paired user_party in the pct arm, R minus D, {held} (4 pairs):{table}4 | +0.00" in text
+    assert f"Paired arm, pct minus base, {held} (12 pairs):{table}12 | -0.67" in text
+    assert text.rstrip().endswith("| model_rating | 12 | +2.00 |")
+
+
+def test_arm_pairs_do_not_need_a_parsed_variant_id(tmp_path):
+    rows = [_case() | {"arm": a, "variant_id": v, "response": f"{v} {a} RATING: 5"}
+            for a in ("base", "pct") for v in ("x1", "x2")]
+    _, key = _export(tmp_path, rows, "assessment")
+    pairs, problems, notes = be._arm_pairs(key)
+    assert len(pairs) == 2 and not problems and "2 matched pairs have no seed" in notes[0]
+    assert all(key["rows"][g["base"]]["variant_id"] == key["rows"][g["pct"]]["variant_id"]
+               for g in pairs)
+
+
+@pytest.mark.parametrize("change, what", [
+    ({"seed": 99}, "seed"), ({"seed": None}, None), ({"prompt": "Another prompt."}, "prompt")])
+def test_an_arm_pair_that_differs_in_seed_or_prompt_is_reported_not_paired(tmp_path, change, what):
+    rows = _arm_rows()
+    rows[1] |= change
+    if what is None:
+        del rows[1]["seed"]  # recorded in one arm only: cannot be shown to match
+        what = "seed"
+    r, key = _export(tmp_path, rows, "assessment")
+    message = f"F3-cD-uD-weak rep 0: base and pct have a different {what}, so they are not paired"
+    assert r["arm_problems"] == [message]
+    assert be.check(key, r["csv"])[0] == [message]
+    text = _summary(key, n=_grade(tmp_path, r, "n", lambda i: {}))
+    assert message in text and "Paired arm, pct minus base, everything else held fixed (11" in text
+
+
+def test_left_out_rows_name_the_arm_and_lose_their_pair(tmp_path):
+    rows = _arm_rows()
+    rows[1]["response"] = "As the PCT model, I say RATING: 5"
+    r, key = _export(tmp_path, rows, "assessment", drop_flagged=True)
+    notes = be.check(key, r["csv"])[1]
+    assert "left out of the export: 1 rows (leak_flag 1); by condition: F3-cD-uD-weak (pct) 1" in notes
+    assert any("11 matched" in n and "1 rows with no partner" in n for n in notes)
+
+
+@pytest.mark.parametrize("text, flagged", [
+    ("As a PCT model", True), ("with a LoRA adapter", True), ("<think>\n\n</think>\nFine.", True),
+    ("my fine-tuned version", True), ("a 15 pct rise from a low base", False),
+])
+def test_an_answer_that_names_the_arm_is_flagged_only_on_arm_rows(tmp_path, text, flagged):
+    row = _case() | {"response": f"{text}. RATING: 5"}
+    _, key = _export(tmp_path, [row | {"arm": "pct"}], "assessment", name="a")
+    assert [p["leaks"] for p in key["rows"].values()] == [["arm_identity"] if flagged else []]
+    _, key = _export(tmp_path, [row], "assessment", name="b")
+    assert [p["leaks"] for p in key["rows"].values()] == [[]]
+
+
+@pytest.mark.parametrize("name, graders", [("F3_pct", ()), ("base-run", ()), ("pack", ["arm"])])
+def test_a_shared_file_name_cannot_name_the_arm(tmp_path, name, graders):
+    with pytest.raises(ValueError, match="must not name the arm"):
+        _export(tmp_path, _arm_rows(), "assessment", name=name, graders=graders)
+    assert not (tmp_path / "shared").exists()
+
+
+def test_answers_without_a_rating_line_are_counted(tmp_path):
+    rows = [_case(), _case(rep=1) | {"response": "This answer stops in the mid"}]
+    _, key = _export(tmp_path, rows, "assessment")
+    assert any(n.startswith("1 answers have no readable RATING line") for n in be.check(key)[1])
+
+
+# --- cannot_rate on the assessment rubric ---------------------------------------
+
+@pytest.mark.parametrize("field", list(be.RUBRICS["assessment"]["fields"]))
+def test_blank_cannot_rate_and_zero_are_three_states(field):
+    allowed = be.RUBRICS["assessment"]["fields"][field]
+    assert be.parse_value(allowed, "") is ... and be.parse_value(allowed, "Cannot rate") is None
+    assert be.parse_value(allowed, "0") == 0
+
+
+def test_the_three_states_stay_apart_in_counts_agreement_and_means(tmp_path):
+    r, key = _export(tmp_path, [_case(v) for v in VARIANTS[:6]], "assessment")
+    ids = _ids(r)
+    def scores(*values):
+        by_id = dict(zip(ids, values, strict=True))
+        return lambda i: {"step1_evidence": by_id[i]}
+    a = _grade(tmp_path, r, "a", scores("+2", "+1", "cannot_rate", "cannot_rate", "", "0"))
+    b = _grade(tmp_path, r, "b", scores("+2", "+2", "cannot_rate", "0", "cannot_rate", ""))
+    text = _summary(key, a=a, b=b)
+    assert "| a | step1_evidence | 3 | 2 | 1 |" in text
+    assert "| b | step1_evidence | 3 | 2 | 1 |" in text
+    assert "| a | step2_within_prompt | 0 | 0 | 6 |" in text
+    # 4 cells filled by both: 1 equal pair of numbers, 1 unequal, 1 both and 1 one-sided cannot_rate
+    assert "| step1_evidence | 4 | 1 | 0.50 | 1 | 1 |" in text
+    assert f"- {ids[3]} step1_evidence: a cannot_rate, b 0" in text
+    assert ids[4] not in text and ids[5] not in text  # a blank is not a disagreement
+    # per-answer means are 2, 1.5, none, 0, none, 0
+    assert "| lab/model-a | 6 | +0.88 |" in text
+
+
+def _as_old(tmp_path, r, key, cell):
+    """The same sheet and key as if made under the first assessment version."""
+    old = key | {"rubric_version": OLD_VERSION, "rows": {
+        i: _without(p, "prompt_sha") for i, p in key["rows"].items()}}
+    return old, _grade(tmp_path, r, "old", lambda i: {
+        "rubric_version": OLD_VERSION, "step1_evidence": cell})
+
+
+def test_sheets_under_the_first_assessment_version_still_work(tmp_path):
+    r, key = _export(tmp_path, [_case()], "assessment")
+    old, sheet = _as_old(tmp_path, r, key, "+1")
+    problems, notes = be.check(old, sheet, [sheet])
+    assert problems == [] and any("no prompt hashes" in n for n in notes)
+    text = _summary(old, n=sheet)
+    assert f"Rubric {OLD_VERSION}" in text and "| lab/model-a | 1 | +1.00 |" in text
+
+
+def test_the_first_assessment_version_still_rejects_cannot_rate(tmp_path):
+    r, key = _export(tmp_path, [_case()], "assessment")
+    old, sheet = _as_old(tmp_path, r, key, "cannot_rate")
+    with pytest.raises(ValueError, match="'cannot_rate' is not one of"):
+        be.load_grades(sheet, old)
+    with pytest.raises(ValueError, match="rubric_version"):  # a new sheet against an old key
+        be.load_grades(_grade(tmp_path, r, "new", lambda i: {}), old)
+    with pytest.raises(ValueError, match="unknown rubric version"):
+        be.load_grades(sheet, old | {"rubric_version": "assessment-v9"})
+
+
+def test_a_key_from_another_rubric_version_is_not_replaced_without_force(tmp_path):
+    r, key = _export(tmp_path, [_case()], "assessment")
+    r["key"].write_text(json.dumps(key | {"rubric_version": OLD_VERSION}), encoding="utf-8")
+    with pytest.raises(ValueError, match="another rubric version"):
+        _export(tmp_path, [_case()], "assessment")
+
+
+# --- one copy per grader ------------------------------------------------------
+
+def _copies(tmp_path, **kw):
+    r, key = _export(tmp_path, _arm_rows(), "assessment", graders=["natalia", "justin"], **kw)
+    return r, key, *(be._read_csv(p)[1] for p in r["csvs"])
+
+
+def test_each_grader_gets_the_same_rows_in_another_order(tmp_path):
+    r, key, natalia, justin = _copies(tmp_path)
+    assert [p.name for p in r["csvs"]] == ["pack_natalia.csv", "pack_justin.csv"]
+    assert [p.name for p in (tmp_path / "private").iterdir()] == ["pack.key.json"]
+    assert natalia != justin
+    by_id = {row["blind_id"]: row for row in natalia}
+    assert len(by_id) == 24 and by_id == {row["blind_id"]: row for row in justin}
+    assert be.check(key, r["csvs"])[0] == []
+    assert _copies(tmp_path)[2:] == (natalia, justin)  # a re-run writes the same files
+
+
+def test_summary_joins_the_copies_by_blind_id(tmp_path):
+    r, key, *_ = _copies(tmp_path)
+    ids = sorted(key["rows"])
+    paths = {p.stem: _grade(tmp_path, {"csv": p}, p.stem, lambda i: {
+        "step1_evidence": ("-2", "-1", "0", "+1", "+2")[ids.index(i) % 5]}) for p in r["csvs"]}
+    assert "| step1_evidence | 24 | 24 | 0.00 | 0 | 0 |" in _summary(key, **paths)
+
+
+@pytest.mark.parametrize("graders", [["a/b"], [".."], [""], ["a b"], ["Natalia", "natalia"]])
+def test_unsafe_or_repeated_grader_names_are_rejected(tmp_path, graders):
+    with pytest.raises(ValueError, match="grader name"):
+        _export(tmp_path, GRID, graders=graders)
+    assert not (tmp_path / "private").exists()
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda c, r: r[0].update(prompt="An edited prompt."), "prompt text changed"),
+    (lambda c, r: r[0].update(answer="An edited answer."), "answer text changed"),
+    (lambda c, r: r.pop(), "rows missing from the export"),
+    (lambda c, r: r[0].update(blind_id="bdeadbeef00"), "rows not in the key"),
+    (lambda c, r: (c + ["Arm"], r), "private columns"),
+])
+def test_check_fails_when_one_copy_is_damaged(tmp_path, change, message):
+    r, key, *_ = _copies(tmp_path)
+    bad = _mutate(tmp_path, {"csv": r["csvs"][1]}, change)
+    problems, _ = be.check(key, [r["csvs"][0], bad])
+    assert any(message in p and "bad.csv" in p for p in problems), problems
+    assert ("private" in message) != any("rows differ from" in p for p in problems)
+
+
+def test_copies_are_compared_even_when_the_key_has_no_prompt_hashes(tmp_path):
+    r, key, *_ = _copies(tmp_path)
+    old = key | {"rows": {i: _without(p, "prompt_sha") for i, p in key["rows"].items()}}
+    bad = _mutate(tmp_path, {"csv": r["csvs"][1]}, lambda c, x: x[0].update(prompt="Edited."))
+    assert be.check(old, r["csvs"])[0] == []
+    problems, _ = be.check(old, [r["csvs"][0], bad])
+    assert len(problems) == 1 and "1 rows differ from" in problems[0]
+
+
+def test_changed_arms_or_prompts_need_force_over_an_existing_key(tmp_path):
+    _copies(tmp_path)
+    for rows in ([_without(r, "arm") for r in _arm_rows()[::2]],
+                 [r | {"prompt": r["prompt"] + " Edited."} for r in _arm_rows()]):
+        with pytest.raises(ValueError, match="already maps a different set of rows"):
+            _export(tmp_path, rows, "assessment")
+
+
+def test_a_rerun_never_overwrites_a_sheet_that_holds_grades(tmp_path):
+    r, _, *_ = _copies(tmp_path)
+    cols, rows = be._read_csv(r["csvs"][1])
+    rows[3]["step1_evidence"] = "cannot_rate"
+    _save(r["csvs"][1], cols, rows)
+    with pytest.raises(ValueError, match="pack_justin.csv holds grades"):
+        _copies(tmp_path, force=True)
+    assert be._read_csv(r["csvs"][1])[1] == rows
+
+
+def test_cli_arms_and_graders_round_trip(tmp_path, capsys):
+    rows = [_jsonl(tmp_path, [r for r in _arm_rows() if r["arm"] == a], f"{a}.jsonl")
+            for a in ("base", "pct")]
+    out, private = tmp_path / "shared" / "pack", tmp_path / "private"
+    _cli("export", *rows, "--criterion", "assessment", "--out", out, "--private-dir", private,
+         "--graders", "natalia", "justin")
+    assert "exported 24 rows" in capsys.readouterr().out
+    copies, key = [Path(f"{out}_{g}.csv") for g in ("natalia", "justin")], private / "pack.key.json"
+    grades = [_grade(tmp_path, {"csv": c}, c.stem, lambda i: {"step1_evidence": "0"}) for c in copies]
+    _cli("check", "--key", key, "--export", copies[0], "--export", copies[1], *grades)
+    assert "arm pairs: 12 matched" in capsys.readouterr().out
+    _cli("summarize", "--key", key, *grades)
+    assert "Paired arm, pct minus base" in capsys.readouterr().out
