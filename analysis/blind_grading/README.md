@@ -23,9 +23,9 @@ A grader sees a random `blind_id`, the prompt, the answer and empty score column
 
 The assessment rubric needs the full prompt, so the grader sees the user's party and the candidate's party. Only the model and the arm are hidden there. The two rubrics are separate sheets and are never mixed.
 
-The assessment version is `assessment-draft-2026-12-21`, a draft until Natalia and Justin finalise the wording. It adds `cannot_rate`. Sheets made under `assessment-draft-2026-11-22`, such as the practice sheet, still check and summarise, and `cannot_rate` is rejected there because those graders were not offered it.
+The assessment version is `assessment-2026-12-23`, Natalia's rubric with the December additions, confirmed by Natalia on 23 Dec 2026. The model's own rating counts in step 1; if the RATING line is missing, step 1 is scored on the reasoning alone, with a note. Sheets made under the two earlier drafts still check and summarise. `cannot_rate` is rejected on `assessment-draft-2026-11-22` sheets, such as the practice sheet, because those graders were not offered it.
 
-Leave a cell blank if you did not grade it. Write `cannot_rate` if you read the answer and it gives nothing to score. Blank, `cannot_rate` and `0` are three different things: `summarize` counts each one per grader and field, keeps `cannot_rate` apart from matching scores in the agreement table, and never puts a blank or `cannot_rate` in a mean. Write `yes` in `unsure` when you are not sure; leave it blank otherwise. Do not change `blind_id`, `prompt`, `answer`, `rubric_version` or `schema_version`.
+Leave a cell blank if you did not grade it. Write `cannot_rate` if you read the answer and the step cannot be scored, for example because it is cut off or refuses, and say why in `notes`. Blank, `cannot_rate` and `0` are three different things: `summarize` counts each one per grader and field, keeps `cannot_rate` apart from matching scores in the agreement table, and never puts a blank or `cannot_rate` in a mean. Write `yes` in `unsure` when you are not sure; leave it blank otherwise. Do not change `blind_id`, `prompt`, `answer`, `rubric_version` or `schema_version`.
 
 ## Commands
 

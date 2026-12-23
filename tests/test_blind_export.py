@@ -1061,3 +1061,18 @@ def test_a_very_long_answer_survives_the_round_trip(tmp_path):
     r, key = _export(tmp_path, [_case() | {"response": "word " * 40_000 + "RATING: 5"}],
                      "assessment")
     assert be.check(key, r["csv"], [r["csv"]])[0] == []
+
+
+def test_a_key_from_the_second_draft_still_takes_cannot_rate(tmp_path):
+    r, key = _export(tmp_path, [_case()], "assessment")
+    draft = "assessment-draft-2026-12-21"
+    assert key["rubric_version"] != draft
+    key["rubric_version"] = draft
+    cols, rows = _shared(r)
+    rows[0] |= {"rubric_version": draft, "step1_evidence": "cannot_rate"}
+    path = tmp_path / "graded.csv"
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, cols)
+        w.writeheader()
+        w.writerows(rows)
+    assert be.load_grades(path, key)[rows[0]["blind_id"]]["step1_evidence"] is None
